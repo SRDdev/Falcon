@@ -15,7 +15,7 @@ watermarks:
   - {name: dwtdct, mode: dwtDctSvd}
 editors:
   - {name: ip2p, steps: 50, text_cfg: 7.5, image_cfg: 1.5, mechanism: instruction_sd, split: seen}
-  - {name: magicbrush, steps: 50, text_cfg: 7.5, image_cfg: 1.5, mechanism: instruction_sd, split: seen}
+  # - {name: magicbrush, steps: 50, text_cfg: 7.5, image_cfg: 1.5, mechanism: instruction_sd, split: seen}  # skipped temporarily (legacy .bin text_encoder)
   - {name: instructdiffusion, steps: 50, text_cfg: 5.0, image_cfg: 1.25, mechanism: instruction_sd, split: seen}
   - {name: sdedit, steps: 50, strength: 0.5, cfg: 7.5, mechanism: noise_resample, split: seen}
   - {name: flux2klein, steps: 4, guidance: 1.0, mechanism: rectified_flow, split: seen}
