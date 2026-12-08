@@ -31,6 +31,15 @@ def _fit(img: Image.Image, mult: int = 8) -> Image.Image:
     return img if (w_fit, h_fit) == (w, h) else img.resize((w_fit, h_fit), Image.LANCZOS)
 
 
+def _from_pretrained_safe(cls, model_id: str, **kw):
+    try:
+        return cls.from_pretrained(model_id, **kw)
+    except Exception as exc:
+        if exc.__class__.__name__ == "SafetensorError" or "header too large" in str(exc) or isinstance(exc, OSError):
+            return cls.from_pretrained(model_id, force_download=True, **kw)
+        raise
+
+
 def _load_ip2p_pipeline(model_id: str, dtype: torch.dtype, variant: str | None):
     from contextlib import contextmanager
     from diffusers import StableDiffusionInstructPix2PixPipeline
@@ -51,7 +60,7 @@ def _load_ip2p_pipeline(model_id: str, dtype: torch.dtype, variant: str | None):
         try:
             return StableDiffusionInstructPix2PixPipeline.from_single_file(
                 model_id, torch_dtype=dtype, safety_checker=None)
-        except (OSError, RuntimeError, ValueError):
+        except (OSError, RuntimeError, ValueError, IndexError):
             with _allow_legacy_pickle():
                 return StableDiffusionInstructPix2PixPipeline.from_single_file(
                     model_id, torch_dtype=dtype, safety_checker=None)
@@ -61,9 +70,9 @@ def _load_ip2p_pipeline(model_id: str, dtype: torch.dtype, variant: str | None):
         kw["variant"] = variant
     try:
         return StableDiffusionInstructPix2PixPipeline.from_pretrained(model_id, **kw)
-    except OSError:
+    except (OSError, RuntimeError, ValueError, IndexError):
         with _allow_legacy_pickle():
-            return StableDiffusionInstructPix2PixPipeline.from_pretrained(model_id, **kw)
+            return _from_pretrained_safe(StableDiffusionInstructPix2PixPipeline, model_id, **kw)
 
 
 class InstructPix2Pix:
@@ -190,8 +199,9 @@ class SDEdit:
 
         self.device = device or get_device()
         self.dtype = dtype if self.device.type == "cuda" else torch.float32
-        self.pipe = StableDiffusionImg2ImgPipeline.from_pretrained(
-            model_id, torch_dtype=self.dtype, variant="fp16" if self.dtype == torch.float16 else None,
+        self.pipe = _from_pretrained_safe(
+            StableDiffusionImg2ImgPipeline, model_id, torch_dtype=self.dtype,
+            variant="fp16" if self.dtype == torch.float16 else None,
             safety_checker=None, requires_safety_checker=False).to(self.device)
         self.pipe.set_progress_bar_config(disable=True)
         self.steps, self.strength, self.cfg = steps, strength, cfg
@@ -217,7 +227,7 @@ class UltraEdit:
 
         self.device = device or get_device()
         dt = torch.bfloat16 if self.device.type == "cuda" else torch.float32
-        self.pipe = StableDiffusion3InstructPix2PixPipeline.from_pretrained(model_id, torch_dtype=dt)
+        self.pipe = _from_pretrained_safe(StableDiffusion3InstructPix2PixPipeline, model_id, torch_dtype=dt)
         if cpu_offload:
             self.pipe.enable_model_cpu_offload()
         else:
@@ -257,7 +267,7 @@ class Flux2Klein:
 
         self.device = device or get_device()
         dt = torch.bfloat16 if self.device.type == "cuda" else torch.float32
-        self.pipe = Flux2KleinPipeline.from_pretrained(model_id, torch_dtype=dt)
+        self.pipe = _from_pretrained_safe(Flux2KleinPipeline, model_id, torch_dtype=dt)
         if cpu_offload:
             self.pipe.enable_model_cpu_offload()
         else:
@@ -287,7 +297,7 @@ class FluxKontext:
 
         self.device = device or get_device()
         dt = torch.bfloat16 if self.device.type == "cuda" else torch.float32
-        self.pipe = FluxKontextPipeline.from_pretrained(model_id, torch_dtype=dt)
+        self.pipe = _from_pretrained_safe(FluxKontextPipeline, model_id, torch_dtype=dt)
         if cpu_offload:
             self.pipe.enable_model_cpu_offload()
         else:
@@ -328,7 +338,7 @@ class QwenImageEdit:
 
         self.device = device or get_device()
         dt = torch.bfloat16 if self.device.type == "cuda" else torch.float32
-        self.pipe = QwenImageEditPipeline.from_pretrained(model_id, torch_dtype=dt)
+        self.pipe = _from_pretrained_safe(QwenImageEditPipeline, model_id, torch_dtype=dt)
         if cpu_offload:
             self.pipe.enable_model_cpu_offload()
         else:
