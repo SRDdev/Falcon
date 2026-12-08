@@ -75,6 +75,27 @@ def _load_ip2p_pipeline(model_id: str, dtype: torch.dtype, variant: str | None):
             return _from_pretrained_safe(StableDiffusionInstructPix2PixPipeline, model_id, **kw)
 
 
+def _configure_pipe_memory(pipe, device: torch.device, cpu_offload: bool | str = False,
+                           large_model: bool = False):
+    """Fit diffusion pipelines inside 15 GB T4 VRAM while keeping larger GPUs fast."""
+    if hasattr(pipe, "enable_attention_slicing"):
+        pipe.enable_attention_slicing()
+    if hasattr(pipe, "enable_vae_slicing"):
+        pipe.enable_vae_slicing()
+
+    if device.type != "cuda":
+        return pipe.to(device)
+
+    vram_gb = torch.cuda.get_device_properties(device).total_memory / (1024 ** 3)
+    if cpu_offload == "sequential" or (large_model and vram_gb <= 16.5):
+        pipe.enable_sequential_cpu_offload()
+    elif cpu_offload or vram_gb <= 16.5:
+        pipe.enable_model_cpu_offload()
+    else:
+        pipe.to(device)
+    return pipe
+
+
 class InstructPix2Pix:
     name = "ip2p"
 
@@ -83,7 +104,8 @@ class InstructPix2Pix:
                  variant: str | None = "fp16"):
         self.device = device or get_device()
         self.dtype = dtype if self.device.type == "cuda" else torch.float32
-        self.pipe = _load_ip2p_pipeline(model_id, self.dtype, variant).to(self.device)
+        self.pipe = _load_ip2p_pipeline(model_id, self.dtype, variant)
+        _configure_pipe_memory(self.pipe, self.device, cpu_offload=False)
         self.pipe.set_progress_bar_config(disable=True)
         self.steps, self.text_cfg, self.image_cfg = steps, text_cfg, image_cfg
 
@@ -202,7 +224,8 @@ class SDEdit:
         self.pipe = _from_pretrained_safe(
             StableDiffusionImg2ImgPipeline, model_id, torch_dtype=self.dtype,
             variant="fp16" if self.dtype == torch.float16 else None,
-            safety_checker=None, requires_safety_checker=False).to(self.device)
+            safety_checker=None, requires_safety_checker=False)
+        _configure_pipe_memory(self.pipe, self.device, cpu_offload=False)
         self.pipe.set_progress_bar_config(disable=True)
         self.steps, self.strength, self.cfg = steps, strength, cfg
 
@@ -222,16 +245,13 @@ class UltraEdit:
     name = "ultraedit"
 
     def __init__(self, model_id: str = "BleachNick/SD3_UltraEdit_freeform", steps: int = 50,
-                 text_cfg: float = 7.5, image_cfg: float = 1.5, device=None, cpu_offload: bool = False):
+                 text_cfg: float = 7.5, image_cfg: float = 1.5, device=None, cpu_offload: bool | str = True):
         from diffusers import StableDiffusion3InstructPix2PixPipeline
 
         self.device = device or get_device()
         dt = torch.bfloat16 if self.device.type == "cuda" else torch.float32
         self.pipe = _from_pretrained_safe(StableDiffusion3InstructPix2PixPipeline, model_id, torch_dtype=dt)
-        if cpu_offload:
-            self.pipe.enable_model_cpu_offload()
-        else:
-            self.pipe.to(self.device)
+        _configure_pipe_memory(self.pipe, self.device, cpu_offload=cpu_offload, large_model=False)
         self.pipe.set_progress_bar_config(disable=True)
         self.steps, self.text_cfg, self.image_cfg = steps, text_cfg, image_cfg
 
@@ -262,16 +282,13 @@ class Flux2Klein:
     name = "flux2klein"
 
     def __init__(self, model_id: str = "black-forest-labs/FLUX.2-klein-4B", steps: int = 4, guidance: float = 1.0,
-                 device=None, cpu_offload: bool = False):
+                 device=None, cpu_offload: bool | str = True):
         from diffusers import Flux2KleinPipeline
 
         self.device = device or get_device()
         dt = torch.bfloat16 if self.device.type == "cuda" else torch.float32
         self.pipe = _from_pretrained_safe(Flux2KleinPipeline, model_id, torch_dtype=dt)
-        if cpu_offload:
-            self.pipe.enable_model_cpu_offload()
-        else:
-            self.pipe.to(self.device)
+        _configure_pipe_memory(self.pipe, self.device, cpu_offload=cpu_offload, large_model=False)
         self.pipe.set_progress_bar_config(disable=True)
         self.steps, self.guidance = steps, guidance
 
@@ -287,21 +304,18 @@ class Flux2Klein:
 
 class FluxKontext:
     """FLUX.1-Kontext [dev] (Black Forest Labs, 2025; gated non-commercial): 12B rectified-flow editor.
-    Needs >= 24 GB in bf16; enable `cpu_offload=True` on 24 GB cards (e.g. L4).
+    Uses sequential CPU offload automatically on <= 16 GB GPUs (e.g. T4 15 GB).
     """
     name = "kontext"
 
     def __init__(self, model_id: str = "black-forest-labs/FLUX.1-Kontext-dev", steps: int = 28,
-                 guidance: float = 2.5, device=None, cpu_offload: bool = False):
+                 guidance: float = 2.5, device=None, cpu_offload: bool | str = True):
         from diffusers import FluxKontextPipeline
 
         self.device = device or get_device()
         dt = torch.bfloat16 if self.device.type == "cuda" else torch.float32
         self.pipe = _from_pretrained_safe(FluxKontextPipeline, model_id, torch_dtype=dt)
-        if cpu_offload:
-            self.pipe.enable_model_cpu_offload()
-        else:
-            self.pipe.to(self.device)
+        _configure_pipe_memory(self.pipe, self.device, cpu_offload=cpu_offload, large_model=True)
         self.pipe.set_progress_bar_config(disable=True)
         self.steps, self.guidance = steps, guidance
 
@@ -328,21 +342,18 @@ class FluxKontext:
 class QwenImageEdit:
     """Qwen-Image-Edit (Alibaba, 2025; Apache-2.0), 20B. VLM-conditioned editor: the input goes through Qwen2.5-VL for
     semantics and the VAE for appearance, so it is a different *mechanism* from instruction-trained (IP2P) or
-    inversion-based editors and is held out from survival-predictor training. bf16 needs ~40 GB; use cpu_offload on
-    smaller cards. Evaluation attack only."""
+    inversion-based editors and is held out from survival-predictor training. Uses sequential CPU offload automatically
+    on <= 16 GB GPUs (e.g. T4 15 GB). Evaluation attack only."""
     name = "qwenedit"
 
     def __init__(self, model_id: str = "Qwen/Qwen-Image-Edit", steps: int = 50, true_cfg: float = 4.0, device=None,
-                 cpu_offload: bool = False):
+                 cpu_offload: bool | str = True):
         from diffusers import QwenImageEditPipeline
 
         self.device = device or get_device()
         dt = torch.bfloat16 if self.device.type == "cuda" else torch.float32
         self.pipe = _from_pretrained_safe(QwenImageEditPipeline, model_id, torch_dtype=dt)
-        if cpu_offload:
-            self.pipe.enable_model_cpu_offload()
-        else:
-            self.pipe.to(self.device)
+        _configure_pipe_memory(self.pipe, self.device, cpu_offload=cpu_offload, large_model=True)
         self.pipe.set_progress_bar_config(disable=True)
         self.steps, self.true_cfg = steps, true_cfg
 
