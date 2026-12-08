@@ -31,24 +31,50 @@ def _fit(img: Image.Image, mult: int = 8) -> Image.Image:
     return img if (w_fit, h_fit) == (w, h) else img.resize((w_fit, h_fit), Image.LANCZOS)
 
 
+def _load_ip2p_pipeline(model_id: str, dtype: torch.dtype, variant: str | None):
+    from contextlib import contextmanager
+    from diffusers import StableDiffusionInstructPix2PixPipeline
+
+    @contextmanager
+    def _allow_legacy_pickle():
+        orig_load = torch.load
+        def _patched_load(*args, **kwargs):
+            kwargs["weights_only"] = False
+            return orig_load(*args, **kwargs)
+        torch.load = _patched_load
+        try:
+            yield
+        finally:
+            torch.load = orig_load
+
+    if model_id.endswith((".ckpt", ".safetensors")):
+        try:
+            return StableDiffusionInstructPix2PixPipeline.from_single_file(
+                model_id, torch_dtype=dtype, safety_checker=None)
+        except (OSError, RuntimeError, ValueError):
+            with _allow_legacy_pickle():
+                return StableDiffusionInstructPix2PixPipeline.from_single_file(
+                    model_id, torch_dtype=dtype, safety_checker=None)
+
+    kw = {"torch_dtype": dtype, "safety_checker": None, "requires_safety_checker": False}
+    if variant and dtype == torch.float16:
+        kw["variant"] = variant
+    try:
+        return StableDiffusionInstructPix2PixPipeline.from_pretrained(model_id, **kw)
+    except OSError:
+        with _allow_legacy_pickle():
+            return StableDiffusionInstructPix2PixPipeline.from_pretrained(model_id, **kw)
+
+
 class InstructPix2Pix:
     name = "ip2p"
 
     def __init__(self, model_id: str = "timbrooks/instruct-pix2pix", steps: int = 50,
                  text_cfg: float = 7.5, image_cfg: float = 1.5, device=None, dtype=torch.float16,
                  variant: str | None = "fp16"):
-        from diffusers import StableDiffusionInstructPix2PixPipeline
-
         self.device = device or get_device()
         self.dtype = dtype if self.device.type == "cuda" else torch.float32
-        if model_id.endswith((".ckpt", ".safetensors")):
-            self.pipe = StableDiffusionInstructPix2PixPipeline.from_single_file(
-                model_id, torch_dtype=self.dtype, safety_checker=None).to(self.device)
-        else:
-            kw = {"torch_dtype": self.dtype, "safety_checker": None, "requires_safety_checker": False}
-            if variant and self.dtype == torch.float16:
-                kw["variant"] = variant
-            self.pipe = StableDiffusionInstructPix2PixPipeline.from_pretrained(model_id, **kw).to(self.device)
+        self.pipe = _load_ip2p_pipeline(model_id, self.dtype, variant).to(self.device)
         self.pipe.set_progress_bar_config(disable=True)
         self.steps, self.text_cfg, self.image_cfg = steps, text_cfg, image_cfg
 
