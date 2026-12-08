@@ -72,3 +72,19 @@ def test_generative_watermark_detects_own_generation_only(name):
     marked, clean = wm.generate(cap, bits, seed), wm.generate_clean(cap, seed)
     assert wm.score(marked, bits, 1e-3)["detected"]
     assert not wm.score(clean, bits, 1e-3)["detected"]
+
+
+@pytest.mark.parametrize("name,kw", [
+    ("magicbrush", {"steps": 4}),
+    ("ultraedit", {"steps": 4, "cpu_offload": True}),
+    ("flux2klein", {"steps": 2, "cpu_offload": True}),
+    ("kontext", {"steps": 4, "cpu_offload": True}),
+])
+def test_editor_smoke(name, kw, image):
+    from wmedit.editors import build_editor
+
+    s, img = image
+    ed = build_editor(name, **kw)
+    out = ed.edit(img, s.plan[0], seed=5)
+    assert out.size == img.size
+

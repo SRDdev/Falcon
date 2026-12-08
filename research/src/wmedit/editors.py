@@ -25,24 +25,30 @@ class Editor(Protocol):
              **overrides) -> Image.Image: ...
 
 
-def _fit(img: Image.Image) -> Image.Image:
+def _fit(img: Image.Image, mult: int = 8) -> Image.Image:
     w, h = img.size
-    w8, h8 = w - w % 8, h - h % 8
-    return img if (w8, h8) == (w, h) else img.resize((w8, h8), Image.LANCZOS)
+    w_fit, h_fit = w - w % mult, h - h % mult
+    return img if (w_fit, h_fit) == (w, h) else img.resize((w_fit, h_fit), Image.LANCZOS)
 
 
 class InstructPix2Pix:
     name = "ip2p"
 
     def __init__(self, model_id: str = "timbrooks/instruct-pix2pix", steps: int = 50,
-                 text_cfg: float = 7.5, image_cfg: float = 1.5, device=None, dtype=torch.float16):
+                 text_cfg: float = 7.5, image_cfg: float = 1.5, device=None, dtype=torch.float16,
+                 variant: str | None = "fp16"):
         from diffusers import StableDiffusionInstructPix2PixPipeline
 
         self.device = device or get_device()
         self.dtype = dtype if self.device.type == "cuda" else torch.float32
-        self.pipe = StableDiffusionInstructPix2PixPipeline.from_pretrained(
-            model_id, torch_dtype=self.dtype, variant="fp16" if self.dtype == torch.float16 else None,
-            safety_checker=None, requires_safety_checker=False).to(self.device)
+        if model_id.endswith((".ckpt", ".safetensors")):
+            self.pipe = StableDiffusionInstructPix2PixPipeline.from_single_file(
+                model_id, torch_dtype=self.dtype, safety_checker=None).to(self.device)
+        else:
+            kw = {"torch_dtype": self.dtype, "safety_checker": None, "requires_safety_checker": False}
+            if variant and self.dtype == torch.float16:
+                kw["variant"] = variant
+            self.pipe = StableDiffusionInstructPix2PixPipeline.from_pretrained(model_id, **kw).to(self.device)
         self.pipe.set_progress_bar_config(disable=True)
         self.steps, self.text_cfg, self.image_cfg = steps, text_cfg, image_cfg
 
@@ -95,6 +101,29 @@ class InstructPix2Pix:
                          generator=gen).images[0]
 
 
+class MagicBrush(InstructPix2Pix):
+    """MagicBrush (Zhang et al., NeurIPS 2023): InstructPix2Pix fine-tuned on human-annotated edits."""
+    name = "magicbrush"
+
+    def __init__(self, model_id: str = "vinesmsuic/magicbrush-jul7", steps: int = 50,
+                 text_cfg: float = 7.5, image_cfg: float = 1.5, device=None, dtype=torch.float16):
+        super().__init__(model_id=model_id, steps=steps, text_cfg=text_cfg, image_cfg=image_cfg,
+                         device=device, dtype=dtype, variant=None)
+
+
+class InstructDiffusion(InstructPix2Pix):
+    """InstructDiffusion (Geng et al., CVPR 2024): generalist instruction-driven SD-1.5 editor.
+
+    Pass a diffusers directory/HF repo or a local .ckpt/.safetensors checkpoint path via `model_id`.
+    """
+    name = "instructdiffusion"
+
+    def __init__(self, model_id: str = "cientgu/InstructDiffusion", steps: int = 50,
+                 text_cfg: float = 5.0, image_cfg: float = 1.25, device=None, dtype=torch.float16):
+        super().__init__(model_id=model_id, steps=steps, text_cfg=text_cfg, image_cfg=image_cfg,
+                         device=device, dtype=dtype, variant=None)
+
+
 class SDEdit:
     """SDEdit (Meng et al., ICLR 2022) with SD-1.5: partial noising to `strength`, then denoise
     with the target caption."""
@@ -121,6 +150,44 @@ class SDEdit:
         return self.pipe(step.target_caption, image=_fit(img), strength=strength or self.strength,
                          num_inference_steps=self.steps, guidance_scale=self.cfg,
                          generator=gen).images[0]
+
+
+class UltraEdit:
+    """UltraEdit (Zhao et al., 2024): SD3-based instruction editor (free-form, mask-free)."""
+    name = "ultraedit"
+
+    def __init__(self, model_id: str = "BleachNick/SD3_UltraEdit_freeform", steps: int = 50,
+                 text_cfg: float = 7.5, image_cfg: float = 1.5, device=None, cpu_offload: bool = False):
+        from diffusers import StableDiffusion3InstructPix2PixPipeline
+
+        self.device = device or get_device()
+        dt = torch.bfloat16 if self.device.type == "cuda" else torch.float32
+        self.pipe = StableDiffusion3InstructPix2PixPipeline.from_pretrained(model_id, torch_dtype=dt)
+        if cpu_offload:
+            self.pipe.enable_model_cpu_offload()
+        else:
+            self.pipe.to(self.device)
+        self.pipe.set_progress_bar_config(disable=True)
+        self.steps, self.text_cfg, self.image_cfg = steps, text_cfg, image_cfg
+
+    @torch.no_grad()
+    def edit(self, img, step: EditStep, seed: int, hook: LatentHook | None = None,
+             steps: int | None = None, text_cfg: float | None = None, image_cfg: float | None = None, **_):
+        if hook is not None:
+            raise NotImplementedError("guided UltraEdit not implemented")
+        orig_size = img.size
+        img = _fit(img, 16)
+        gen = torch.Generator(self.device).manual_seed(seed)
+        out = self.pipe(
+            prompt=step.instruction,
+            image=img,
+            mask_img=None,
+            num_inference_steps=steps or self.steps,
+            guidance_scale=self.text_cfg if text_cfg is None else text_cfg,
+            image_guidance_scale=self.image_cfg if image_cfg is None else image_cfg,
+            generator=gen,
+        ).images[0]
+        return out.resize(orig_size, Image.LANCZOS) if out.size != orig_size else out
 
 
 class Flux2Klein:
@@ -151,6 +218,46 @@ class Flux2Klein:
         gen = torch.Generator(self.device).manual_seed(seed)
         return self.pipe(image=img, prompt=step.instruction, height=img.height, width=img.width,
                          num_inference_steps=self.steps, guidance_scale=self.guidance, generator=gen).images[0]
+
+
+class FluxKontext:
+    """FLUX.1-Kontext [dev] (Black Forest Labs, 2025; gated non-commercial): 12B rectified-flow editor.
+    Needs >= 24 GB in bf16; enable `cpu_offload=True` on 24 GB cards (e.g. L4).
+    """
+    name = "kontext"
+
+    def __init__(self, model_id: str = "black-forest-labs/FLUX.1-Kontext-dev", steps: int = 28,
+                 guidance: float = 2.5, device=None, cpu_offload: bool = False):
+        from diffusers import FluxKontextPipeline
+
+        self.device = device or get_device()
+        dt = torch.bfloat16 if self.device.type == "cuda" else torch.float32
+        self.pipe = FluxKontextPipeline.from_pretrained(model_id, torch_dtype=dt)
+        if cpu_offload:
+            self.pipe.enable_model_cpu_offload()
+        else:
+            self.pipe.to(self.device)
+        self.pipe.set_progress_bar_config(disable=True)
+        self.steps, self.guidance = steps, guidance
+
+    @torch.no_grad()
+    def edit(self, img, step: EditStep, seed: int, hook: LatentHook | None = None,
+             steps: int | None = None, guidance: float | None = None, **_):
+        if hook is not None:
+            raise NotImplementedError("guided FLUX.1-Kontext editing not implemented")
+        orig_size = img.size
+        img = _fit(img, 16)
+        gen = torch.Generator(self.device).manual_seed(seed)
+        out = self.pipe(
+            image=img,
+            prompt=step.instruction,
+            height=img.height,
+            width=img.width,
+            num_inference_steps=steps or self.steps,
+            guidance_scale=self.guidance if guidance is None else guidance,
+            generator=gen,
+        ).images[0]
+        return out.resize(orig_size, Image.LANCZOS) if out.size != orig_size else out
 
 
 class QwenImageEdit:
@@ -185,7 +292,16 @@ class QwenImageEdit:
         return out.resize(img.size, Image.LANCZOS) if out.size != img.size else out
 
 
-REGISTRY = {"ip2p": InstructPix2Pix, "sdedit": SDEdit, "flux2klein": Flux2Klein, "qwenedit": QwenImageEdit}
+REGISTRY = {
+    "ip2p": InstructPix2Pix,
+    "magicbrush": MagicBrush,
+    "instructdiffusion": InstructDiffusion,
+    "sdedit": SDEdit,
+    "ultraedit": UltraEdit,
+    "flux2klein": Flux2Klein,
+    "kontext": FluxKontext,
+    "qwenedit": QwenImageEdit,
+}
 
 
 def build_editor(name: str, **kwargs) -> Editor:
