@@ -119,12 +119,18 @@ class Experiment:
                     out = wm.embed(img, self.payload(wm, s.id))
                 out.save(p)
         log.info("embed stage done")
+        self._wm_cache.clear()
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     # ---------------------------------------------------------------- stage 2
     def edit(self):
         from .editors import build_editor
         from .methods import build_method
 
+        self._wm_cache.clear()
+        gc.collect()
         for ed_name, ed_cfg in self.ed_cfgs.items():
             todo = [(m, w, s) for m in self.methods for w in self.wm_cfgs for s in self.samples
                     if self._applicable(m, w) and not self.level_path(m, ed_name, w, s.id, self.rounds).exists()]
@@ -133,7 +139,8 @@ class Experiment:
             editor = build_editor(ed_name, **{k: v for k, v in ed_cfg.items() if k not in ("name", "mechanism", "split")})
             t0, n = time.time(), 0
             for m_name, wm_name, s in todo:
-                method = build_method(self.methods[m_name], editor, self.watermark(wm_name))
+                wm = None if m_name == "baseline" else self.watermark(wm_name)
+                method = build_method(self.methods[m_name], editor, wm)
                 prev = Image.open(self.l0_path(wm_name, s.id)).convert("RGB")
                 state: dict = {}
                 for step in s.plan:

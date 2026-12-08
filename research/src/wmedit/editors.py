@@ -32,6 +32,7 @@ def _fit(img: Image.Image, mult: int = 8) -> Image.Image:
 
 
 def _from_pretrained_safe(cls, model_id: str, **kw):
+    kw.setdefault("low_cpu_mem_usage", True)
     try:
         return cls.from_pretrained(model_id, **kw)
     except Exception as exc:
