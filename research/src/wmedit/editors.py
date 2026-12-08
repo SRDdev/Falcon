@@ -131,21 +131,50 @@ class MagicBrush(InstructPix2Pix):
     """MagicBrush (Zhang et al., NeurIPS 2023): InstructPix2Pix fine-tuned on human-annotated edits."""
     name = "magicbrush"
 
-    def __init__(self, model_id: str = "vinesmsuic/magicbrush-jul7", steps: int = 50,
+    def __init__(self, model_id: str = "JovanHengGhimHong/magicbrush-diffusers", steps: int = 50,
                  text_cfg: float = 7.5, image_cfg: float = 1.5, device=None, dtype=torch.float16):
         super().__init__(model_id=model_id, steps=steps, text_cfg=text_cfg, image_cfg=image_cfg,
                          device=device, dtype=dtype, variant=None)
 
 
+def _ensure_instructdiffusion_ckpt() -> str:
+    import os
+    import urllib.request
+    from pathlib import Path
+
+    base = Path(os.environ.get("HF_HOME", "checkpoints")) / "instructdiffusion"
+    base.mkdir(parents=True, exist_ok=True)
+    ckpt = base / "v1-5-pruned-emaonly-adaption-task-humanalign.ckpt"
+    if ckpt.exists() and ckpt.stat().st_size > 1_000_000_000:
+        return str(ckpt)
+    url_prefix = "https://github.com/TiankaiHang/storage-2023/releases/download/0924/v1-5-pruned-emaonly-adaption-task-humanalign_"
+    tmp = ckpt.with_suffix(".ckpt.tmp")
+    with open(tmp, "wb") as out:
+        for suffix in ("aa", "ab", "ac", "ad", "ae", "af"):
+            part_path = base / f"part_{suffix}"
+            if not part_path.exists():
+                urllib.request.urlretrieve(url_prefix + suffix, part_path)
+            with open(part_path, "rb") as pf:
+                while chunk := pf.read(8 * 1024 * 1024):
+                    out.write(chunk)
+    tmp.replace(ckpt)
+    for suffix in ("aa", "ab", "ac", "ad", "ae", "af"):
+        (base / f"part_{suffix}").unlink(missing_ok=True)
+    return str(ckpt)
+
+
 class InstructDiffusion(InstructPix2Pix):
     """InstructDiffusion (Geng et al., CVPR 2024): generalist instruction-driven SD-1.5 editor.
 
-    Pass a diffusers directory/HF repo or a local .ckpt/.safetensors checkpoint path via `model_id`.
+    Downloads the official human-aligned checkpoint automatically when `model_id='cientgu/InstructDiffusion'`,
+    or accepts a diffusers directory/HF repo or local .ckpt/.safetensors path.
     """
     name = "instructdiffusion"
 
     def __init__(self, model_id: str = "cientgu/InstructDiffusion", steps: int = 50,
                  text_cfg: float = 5.0, image_cfg: float = 1.25, device=None, dtype=torch.float16):
+        if model_id == "cientgu/InstructDiffusion":
+            model_id = _ensure_instructdiffusion_ckpt()
         super().__init__(model_id=model_id, steps=steps, text_cfg=text_cfg, image_cfg=image_cfg,
                          device=device, dtype=dtype, variant=None)
 
